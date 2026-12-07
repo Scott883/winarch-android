@@ -2,6 +2,14 @@ package io.github.winarch.android;
 
 import android.content.Context;
 
+import java.io.File;
+import java.io.FileOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyStore;
+import java.security.cert.Certificate;
+import java.util.Base64;
+import java.util.Enumeration;
+
 import dev.jdtech.mpv.MPVLib;
 import io.github.winarch.core.AudioOut;
 import io.github.winarch.core.Player;
@@ -50,6 +58,12 @@ final class MpvAndroid implements Player.Mpv, MPVLib.EventObserver {
             {"save-position-on-quit", "no"},
         };
         for (String[] o : options) mpv.setOptionString(o[0], o[1]);
+        // libmpv's network code (libcurl) has no certificate list of its own on
+        // Android, so give it the phone's trusted certificates; without this every
+        // https link fails with "TLS certificate verification failed".
+        String ca = writeCaBundle(ctx);
+        if (ca != null) mpv.setOptionString("tls-ca-file", ca);
+        mpv.setOptionString("tls-verify", "yes");
         mpv.init();
         mpv.addObserver(this);
         mpv.observeProperty("duration", FORMAT_DOUBLE);
@@ -57,6 +71,36 @@ final class MpvAndroid implements Player.Mpv, MPVLib.EventObserver {
         mpv.observeProperty("audio-params/channel-count", FORMAT_INT64);
         mpv.observeProperty("audio-bitrate", FORMAT_DOUBLE);
         mpv.observeProperty("media-title", FORMAT_STRING);
+    }
+
+    /** Writes the phone's trusted CA certificates (system and user-added) as one PEM file. */
+    private static String writeCaBundle(Context ctx) {
+        File out = new File(ctx.getCacheDir(), "cacert.pem");
+        File tmp = new File(ctx.getCacheDir(), "cacert.pem.tmp");
+        try {
+            KeyStore ks = KeyStore.getInstance("AndroidCAStore");
+            ks.load(null, null);
+            Base64.Encoder b64 = Base64.getMimeEncoder(64, new byte[] {'\n'});
+            StringBuilder pem = new StringBuilder(256 * 1024);
+            int n = 0;
+            for (Enumeration<String> e = ks.aliases(); e.hasMoreElements(); ) {
+                Certificate c = ks.getCertificate(e.nextElement());
+                if (c == null) continue;
+                pem.append("-----BEGIN CERTIFICATE-----\n")
+                   .append(b64.encodeToString(c.getEncoded()))
+                   .append("\n-----END CERTIFICATE-----\n");
+                n++;
+            }
+            if (n == 0) return null;
+            try (FileOutputStream fo = new FileOutputStream(tmp)) {
+                fo.write(pem.toString().getBytes(StandardCharsets.US_ASCII));
+            }
+            if (!tmp.renameTo(out)) return null;
+            return out.getAbsolutePath();
+        } catch (Exception ex) {
+            android.util.Log.w("WinArch", "could not write CA bundle", ex);
+            return null;
+        }
     }
 
     @Override public void command(String... args) {
